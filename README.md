@@ -13,7 +13,7 @@ The impressive performance gains of modern language models currently rely on sca
 pip install -r requirements.txt
 ```
 
-2. **Apply the llmfoundry patch:**
+2. **Apply the llmfoundry patch (only necessary for the evaluation script):**
 ```bash
 patch -p1 -d /path/to/site-packages < memory_models_llmfoundry_v20.patch
 ```
