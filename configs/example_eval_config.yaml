@@ -1,0 +1,28 @@
+# Example evaluation configuration for memory-augmented models
+
+# Basic settings
+max_seq_len: 2048
+device_eval_batch_size: 8
+precision: fp32
+seed: 42
+
+# Evaluation tasks
+icl_tasks:
+  # Example 1: Multiple choice task
+  - label: hellaswag_val
+    dataset_uri: /path/to/hellaswag.jsonl
+    num_fewshot: [10]
+    icl_task_type: multiple_choice
+    metric_names:
+      - InContextLearningMultipleChoiceAccuracy
+
+  # Example 2: Generation task
+  - label: qa_task
+    dataset_uri: /path/to/qa_val.jsonl
+    num_fewshot: [5]
+    icl_task_type: generation_task_with_answers
+    metric_names:
+      - InContextLearningGenerationExactMatchAccuracy
+    generation_kwargs:
+      max_new_tokens: 50
+      temperature: 0.0

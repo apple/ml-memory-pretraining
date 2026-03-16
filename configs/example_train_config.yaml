@@ -1,0 +1,23 @@
+# Example training configuration for memory-augmented models
+
+# Basic settings
+max_seq_len: 2048
+batch_size: 4
+precision: fp32
+seed: 42
+
+# Memory architecture
+memory_levels: ["1", "2"]
+ffn_memory_tokens: [128, 32]
+num_clusters: [16, 256]
+added_generic_memory: 1
+
+# Training hyperparameters (exemplary, tune to your setup)
+lr: 1e-4
+num_steps: 100
+
+# Training dataset (HuggingFace dataset name or local path)
+dataset_name: "mlfoundations/dclm-baseline-1.0"
+dataset_split: "train"
+dataset_text_field: "text"
+dataset_streaming: true

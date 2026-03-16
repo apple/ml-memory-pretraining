@@ -1,0 +1,416 @@
+diff --git a/llmfoundry/eval/datasets/in_context_learning_evaluation.py b/llmfoundry/eval/datasets/in_context_learning_evaluation.py
+index b14f7d43..6998949a 100644
+--- a/llmfoundry/eval/datasets/in_context_learning_evaluation.py
++++ b/llmfoundry/eval/datasets/in_context_learning_evaluation.py
+@@ -108,6 +108,9 @@ class InContextLearningDataset(Dataset):
+         static_keys (List): A list of the key values which will be broadcast across a batch (e.g. it is the same for each batch element).
+         list_keys (List): A list of the batch keys whose values are lists which will be split using list methods during calls to split_batch.
+         tensor_keys (List): A list of the batch keys whose values are tensors which will be split using tensor methods during calls to split_batch.
++        dynamic_prelimiter_key (str): Optional key name in the dataset that contains dynamic prelimiter content, a prelimiter that is unique per example,
++            like text from RAG. 
++        dynamic_delimiter (str): Optional delimiter to insert after the dynamic prelimiter content and before the context, eg. '\\n\\n'.
+     """
+ 
+     def __init__(
+@@ -137,6 +140,8 @@ class InContextLearningDataset(Dataset):
+         static_keys: Optional[list] = None,
+         list_keys: Optional[list] = None,
+         tensor_keys: Optional[list] = None,
++        dynamic_prelimiter_key: Optional[str] = None,
++        dynamic_delimiter: str = '',
+     ):
+         self.tokenizer = tokenizer
+         self.prefix_space = tokenizer_needs_prefix_space(self.tokenizer)
+@@ -147,6 +152,8 @@ class InContextLearningDataset(Dataset):
+         self.padding_side = padding_side
+         self.padding_size = padding_size if padding_size else self.max_seq_len
+         self.prelimiter = prelimiter
++        self.dynamic_prelimiter_key = dynamic_prelimiter_key
++        self.dynamic_delimiter = dynamic_delimiter
+         self.example_delimiter = example_delimiter
+         self.continuation_delimiter = continuation_delimiter
+         self.context_key = context_key
+@@ -345,10 +352,33 @@ class InContextLearningDataset(Dataset):
+ 
+         Returns:
+             str: The constructed context. The default output context is
+-                 formatted as follows: f'{self.prelimiter}{example[self.context_key]}{self.continuation_delimiter}'
++                 formatted as follows: f'{prelimiter_text}{example[self.context_key]}{self.continuation_delimiter}'
++                 where prelimiter_text is either the static self.prelimiter or dynamic content from the dataset
+         """
+         ctxt = example[self.context_key]
+-        ctxt = f'{self.prelimiter}{ctxt}'
++        
++        # Start with dynamic prelimiter if provided, then add static prelimiter
++        prelimiter_text = ""
++        
++        # Add dynamic prelimiter first if provided
++        if self.dynamic_prelimiter_key and self.dynamic_prelimiter_key in example:
++            dynamic_content = example[self.dynamic_prelimiter_key]
++            # Handle list or string dynamic content
++            if isinstance(dynamic_content, list) and len(dynamic_content) > 0:
++                dynamic_content = dynamic_content[0]
++            elif isinstance(dynamic_content, str):
++                pass  # Already a string
++            else:
++                dynamic_content = ""
++            
++            # Only add delimiter if we actually have dynamic content
++            if dynamic_content:
++                dynamic_delimiter = getattr(self, 'dynamic_delimiter', '')
++                prelimiter_text = f'Document: {dynamic_content}{dynamic_delimiter}'
++        
++        # Add the static prelimiter after dynamic content
++        prelimiter_text = f'{prelimiter_text}{self.prelimiter}'
++        ctxt = f'{prelimiter_text}{ctxt}'
+         if len(preceding_text) > 0:
+             ctxt = f'{self.example_delimiter}{ctxt}'
+         ctxt = f'{ctxt}{self.continuation_delimiter}'
+@@ -521,6 +551,24 @@ class InContextLearningDataset(Dataset):
+             ctxt,
+             example,
+         )
++        
++        # Preserve cluster_ids and other non-text fields from original example
++        if 'cluster_ids' in example:
++            tokenized_example['cluster_ids'] = example['cluster_ids']
++        
++        # Debug: Save first example context to file for format verification
++        if not hasattr(self, '_debug_saved') and example_idx == 0:
++            debug_context = f"{prompt_and_fewshot}{ctxt}"
++            debug_filename = f"debug_context_{self.__class__.__name__}.txt"
++            with open(debug_filename, 'w', encoding='utf-8') as f:
++                f.write("=== FULL CONTEXT ===\\n")
++                f.write(debug_context)
++                f.write(f"\\n\\n=== TOKENIZED LENGTH: {len(tokenized_example[self.context_key])} ===\\n")
++                f.write(f"=== DYNAMIC PRELIMITER KEY: {getattr(self, 'dynamic_prelimiter_key', 'None')} ===\\n")
++                f.write(f"=== DYNAMIC DELIMITER: {repr(getattr(self, 'dynamic_delimiter', ''))} ===\\n")
++            print(f"DEBUG: Saved context format to {debug_filename}")
++            self._debug_saved = True
++            
+         return tokenized_example
+ 
+     def collate_fn(self, data: list[dict[str, Any]]) -> dict[str, Any]:
+@@ -538,11 +586,21 @@ class InContextLearningDataset(Dataset):
+         for data_pair in data:
+             for batch_key, data_key in self.batch_mapping.items():
+                 batch[batch_key].append(data_pair[data_key])
++            if 'cluster_ids' in data_pair:
++                batch['cluster_ids'].append(data_pair['cluster_ids'])
+             if 'continuation_indices' in data_pair:
+                 batch['continuation_indices'].append(
+                     data_pair['continuation_indices'],
+                 )
+ 
++        # Only process cluster_ids if they appear in data
++        if 'cluster_ids' in batch and batch['cluster_ids']:
++            batch['cluster_ids'] = torch.stack(list(map(torch.tensor, batch['cluster_ids'])))
++        else:
++            # Remove empty cluster_ids to avoid batch splitting issues
++            if 'cluster_ids' in batch:
++                del batch['cluster_ids']
++                
+         batch = convert_tokens_to_tensors(batch, self.tokenize_labels)
+         batch['attention_mask'] = ~(batch['input_ids'] == self.pad_tok_id)
+         return batch
+@@ -601,6 +659,10 @@ class InContextLearningGenerationTaskWithAnswersDataset(
+         cot_delimiter: str = '',
+         early_stopping_criteria: Optional[list[str]] = None,
+         do_normalization: bool = True,
++        dynamic_prelimiter_key: Optional[str] = None,
++        dynamic_delimiter: str = '',
++        *args: Any,
++        **kwargs: Any,
+     ):
+         if tokenizer.eos_token_id is None:
+             raise ValueError(
+@@ -616,7 +678,7 @@ class InContextLearningGenerationTaskWithAnswersDataset(
+             'do_normalization',
+             'stopping_criteria',
+         ]
+-        tensor_keys = ['input_ids', 'attention_mask']
++        tensor_keys = ['input_ids', 'attention_mask', 'cluster_ids']
+         list_keys = ['labels']
+         super().__init__(
+             dataset_uri=dataset_uri,
+@@ -645,6 +707,10 @@ class InContextLearningGenerationTaskWithAnswersDataset(
+             static_keys=static_keys,
+             list_keys=list_keys,
+             tensor_keys=tensor_keys,
++            dynamic_prelimiter_key=dynamic_prelimiter_key,
++            dynamic_delimiter=dynamic_delimiter,
++            *args,
++            **kwargs,
+         )
+         # NOTE: set these after init call because they take class vars
+         self.early_stopping_criteria = early_stopping_criteria
+@@ -661,6 +727,7 @@ class InContextLearningGenerationTaskWithAnswersDataset(
+                 'eos_token_id': self.tokenizer.eos_token_id,
+                 'max_new_tokens': max(self.max_answer_length, 1),
+             },
++            'cluster_ids' : [],
+         }
+         self.batch_mapping = {
+             'input_ids': self.context_key,
+@@ -795,6 +862,8 @@ class InContextLearningGenerationTaskWithAnswersDataset(
+                 batch_size,
+             )
+         batch['generation_kwargs']['stopping_criteria'] = stopping_criteria
++        if 'cluster_ids' in batch and batch['cluster_ids'] is not None:
++            batch['generation_kwargs']['cluster_ids'] = batch['cluster_ids']
+         return batch
+ 
+     def split_batch(self, batch: Any,
+@@ -872,6 +941,8 @@ class InContextLearningLMTaskDataset(InContextLearningDataset):
+         generation_kwargs: Optional[dict] = None,
+         static_keys: Optional[list] = None,
+         list_keys: Optional[list] = None,
++        dynamic_prelimiter_key: Optional[str] = None,
++        dynamic_delimiter: str = '',
+     ):
+         super().__init__(
+             dataset_uri=dataset_uri,
+@@ -907,12 +978,15 @@ class InContextLearningLMTaskDataset(InContextLearningDataset):
+                 'continuation_indices': [],
+                 'mode': 'icl_task',
+                 'labels': [],
++                'cluster_ids': []
+             },
+             batch_mapping={
+                 'input_ids': 'context',
+                 'labels': 'context',
+             },
+             padding_side='right',
++            dynamic_prelimiter_key=dynamic_prelimiter_key,
++            dynamic_delimiter=dynamic_delimiter,
+         )
+ 
+ 
+@@ -971,6 +1045,8 @@ class InContextLearningMultipleChoiceTaskDataset(InContextLearningDataset):
+         list_of_tensors_keys: Optional[list] = None,
+         list_of_tuples_keys: Optional[list] = None,
+         list_of_primitives: Optional[list] = None,
++        dynamic_prelimiter_key: Optional[str] = None,
++        dynamic_delimiter: str = '',
+     ):
+         self.choices_key = choices_key
+         base_batch = {
+@@ -980,11 +1056,12 @@ class InContextLearningMultipleChoiceTaskDataset(InContextLearningDataset):
+             'labels': [],
+             'gold_indices': [],
+             'choice_groupings': [],
++            'cluster_ids': [],
+         }
+         if not static_keys:
+             static_keys = ['mode', 'generation_kwargs']
+         if not tensor_keys:
+-            tensor_keys = ['input_ids', 'labels', 'attention_mask']
++            tensor_keys = ['input_ids', 'labels', 'attention_mask', 'cluster_ids']
+         self.list_of_tensors_keys = list_of_tensors_keys or [
+             'continuation_indices',
+         ]
+@@ -1017,11 +1094,14 @@ class InContextLearningMultipleChoiceTaskDataset(InContextLearningDataset):
+             static_keys=static_keys,
+             tensor_keys=tensor_keys,
+             padding_side='right',
++            dynamic_prelimiter_key=dynamic_prelimiter_key,
++            dynamic_delimiter=dynamic_delimiter,
+         )
+         self.num_choices = len(self.dataset[0][self.choices_key])
+         self.batch_mapping_per_choice = {
+             'input_ids': 'context',
+             'labels': 'context',
++            'cluster_ids': 'cluster_ids',
+         }
+         self.batch_map_per_example = {'gold_indices': 'gold'}
+ 
+@@ -1121,6 +1201,11 @@ class InContextLearningMultipleChoiceTaskDataset(InContextLearningDataset):
+             )
+ 
+         tokenized_example['gold'] = example['gold']
++        
++        # Preserve cluster_ids and other non-text fields from original example
++        if 'cluster_ids' in example:
++            tokenized_example['cluster_ids'] = example['cluster_ids']
++            
+         return tokenized_example
+ 
+     def collate_fn(self, data: list[dict[str, Any]]) -> dict[str, Any]:
+@@ -1151,11 +1236,21 @@ class InContextLearningMultipleChoiceTaskDataset(InContextLearningDataset):
+                     data_pair['continuation_indices'][i],
+                 )
+                 batch['labels'].append(context_enc)
++                if 'cluster_ids' in data_pair:
++                    batch['cluster_ids'].append(data_pair['cluster_ids'])
+ 
+             batch['gold_indices'].append(data_pair['gold'])
+             choice_end_idx = len(batch['continuation_indices'])
+             batch['choice_groupings'].append((choice_start_idx, choice_end_idx))
+ 
++        # Only process cluster_ids if they appear in data
++        if 'cluster_ids' in batch and batch['cluster_ids']:
++            batch['cluster_ids'] = torch.stack(list(map(torch.tensor, batch['cluster_ids'])))
++        else:
++            # Remove empty cluster_ids to avoid batch splitting issues
++            if 'cluster_ids' in batch:
++                del batch['cluster_ids']
++                
+         batch = convert_tokens_to_tensors(batch, self.tokenize_labels)
+         batch['attention_mask'] = ~(batch['input_ids'] == self.pad_tok_id)
+         return batch
+@@ -1272,9 +1367,11 @@ class InContextLearningSchemaTaskDataset(
+         generation_kwargs: Optional[dict] = None,
+         list_keys: Optional[list] = None,
+         choices_key: str = 'context_options',
++        dynamic_prelimiter_key: Optional[str] = None,
++        dynamic_delimiter: str = '',
+     ):
+         static_keys = ['mode']
+-        tensor_keys = ['input_ids', 'labels', 'attention_mask']
++        tensor_keys = ['input_ids', 'labels', 'attention_mask', 'cluster_ids']
+         list_of_tensors_keys = ['continuation_indices']
+         super().__init__(
+             dataset_uri=dataset_uri,
+@@ -1303,6 +1400,8 @@ class InContextLearningSchemaTaskDataset(
+             static_keys=static_keys,
+             tensor_keys=tensor_keys,
+             list_of_tensors_keys=list_of_tensors_keys,
++            dynamic_prelimiter_key=dynamic_prelimiter_key,
++            dynamic_delimiter=dynamic_delimiter,
+         )
+         self.base_batch = {
+             'input_ids': [],
+@@ -1311,6 +1410,7 @@ class InContextLearningSchemaTaskDataset(
+             'labels': [],
+             'gold_indices': [],
+             'choice_groupings': [],
++            'cluster_ids': [],
+         }
+ 
+     def get_effective_batch_size(self, batch_size: int) -> int:
+@@ -1342,9 +1442,30 @@ class InContextLearningSchemaTaskDataset(
+         gold_idx = example['gold']
+         continuation = example['continuation']
+         context = context_options[gold_idx]
++        
++        # Start with dynamic prelimiter if provided, then add static prelimiter
++        prelimiter_text = ""
++        
++        # Add dynamic prelimiter first if provided
++        if self.dynamic_prelimiter_key and self.dynamic_prelimiter_key in example:
++            dynamic_content = example[self.dynamic_prelimiter_key]
++            # Handle list or string dynamic content
++            if isinstance(dynamic_content, list) and len(dynamic_content) > 0:
++                dynamic_content = dynamic_content[0]
++            elif isinstance(dynamic_content, str):
++                pass  # Already a string
++            else:
++                dynamic_content = ""
++            if dynamic_content:
++                dynamic_delimiter = getattr(self, 'dynamic_delimiter', '')
++                prelimiter_text = f'Document: {dynamic_content}{dynamic_delimiter}'
++        
++        # Always add the static prelimiter after dynamic content
++        prelimiter_text = f'{prelimiter_text}{self.prelimiter}'
++        
+         if len(preceding_text) > 0:
+             context = f'{self.example_delimiter}{context}'
+-        context = f'{self.prelimiter}{context}{self.continuation_delimiter}{continuation}'
++        context = f'{prelimiter_text}{context}{self.continuation_delimiter}{continuation}'
+         return context
+ 
+     def _construct_multiple_contexts(
+@@ -1364,17 +1485,40 @@ class InContextLearningSchemaTaskDataset(
+             list: All context options for the selected example with formatting
+         """
+         context_options = example[self.choices_key]
++        
++        # Start with dynamic prelimiter if provided, then add static prelimiter
++        prelimiter_text = ""
++        
++        # Add dynamic prelimiter first if provided
++        if self.dynamic_prelimiter_key and self.dynamic_prelimiter_key in example:
++            dynamic_content = example[self.dynamic_prelimiter_key]
++            # Handle list or string dynamic content
++            if isinstance(dynamic_content, list) and len(dynamic_content) > 0:
++                dynamic_content = dynamic_content[0]
++            elif isinstance(dynamic_content, str):
++                pass  # Already a string
++            else:
++                dynamic_content = ""
++            
++            # Only add delimiter if we actually have dynamic content
++            if dynamic_content:
++                dynamic_delimiter = getattr(self, 'dynamic_delimiter', '')
++                prelimiter_text = f'Document: {dynamic_content}{dynamic_delimiter}'
++        
++        # Always add the static prelimiter after dynamic content
++        prelimiter_text = f'{prelimiter_text}{self.prelimiter}'
++        
+         if len(preceding_text) > 0:
+             if self.strip_data:
+                 cont_del = self.continuation_delimiter.rstrip()
+             else:
+                 cont_del = self.continuation_delimiter
+             context_options = [
+-                f'{self.prelimiter}{self.example_delimiter}{c}{cont_del}'
++                f'{prelimiter_text}{self.example_delimiter}{c}{cont_del}'
+                 for c in context_options
+             ]
+         else:
+-            context_options = [f'{self.prelimiter}{c}' for c in context_options]
++            context_options = [f'{prelimiter_text}{c}' for c in context_options]
+         return context_options
+ 
+     def _prep_example(
+@@ -1414,6 +1558,27 @@ class InContextLearningSchemaTaskDataset(
+             ctxt,
+             example,
+         )
++        
++        # Preserve cluster_ids and other non-text fields from original example
++        if 'cluster_ids' in example:
++            tokenized_example['cluster_ids'] = example['cluster_ids']
++        
++        # Debug: Save first example context to file for format verification
++        if not hasattr(self, '_debug_saved') and example_idx == 0:
++            # For schema tasks, ctxt is a list of contexts, so join the first one for debugging
++            debug_context_str = ctxt[0] if isinstance(ctxt, list) else str(ctxt)
++            debug_context = f"{prompt_and_fewshot}{debug_context_str}"
++            debug_filename = f"debug_context_{self.__class__.__name__}.txt"
++            with open(debug_filename, 'w', encoding='utf-8') as f:
++                f.write("=== FULL CONTEXT (First Choice) ===\\n")
++                f.write(debug_context)
++                f.write(f"\\n\\n=== TOTAL CHOICES: {len(ctxt) if isinstance(ctxt, list) else 1} ===\\n")
++                f.write(f"=== TOKENIZED LENGTH: {len(tokenized_example[self.context_key][0]) if isinstance(tokenized_example[self.context_key], list) else len(tokenized_example[self.context_key])} ===\\n")
++                f.write(f"=== DYNAMIC PRELIMITER KEY: {getattr(self, 'dynamic_prelimiter_key', 'None')} ===\\n")
++                f.write(f"=== DYNAMIC DELIMITER: {repr(getattr(self, 'dynamic_delimiter', ''))} ===\\n")
++            print(f"DEBUG: Saved context format to {debug_filename}")
++            self._debug_saved = True
++            
+         return tokenized_example
+ 
+     def tokenize_example(
+@@ -1484,6 +1649,11 @@ class InContextLearningSchemaTaskDataset(
+             tokenized_example[self.answer_key].append(tokenized_continuation)
+ 
+         tokenized_example['gold'] = example['gold']
++        
++        # Preserve cluster_ids and other non-text fields from original example
++        if 'cluster_ids' in example:
++            tokenized_example['cluster_ids'] = example['cluster_ids']
++            
+         return tokenized_example
+ 
+ 
+@@ -1736,3 +1906,10 @@ def get_icl_task_dataloader(
+             destination_path=destination_path,
+             kwargs=kwargs,
+         )
++
++# Register the upgraded classes to override the defaults in llmfoundry registry
++# This allows construct_from_registry to use cluster_ids-aware datasets
++registry.icl_datasets.register('multiple_choice')(InContextLearningMultipleChoiceTaskDataset)
++registry.icl_datasets.register('schema')(InContextLearningSchemaTaskDataset)
++registry.icl_datasets.register('language_modeling')(InContextLearningLMTaskDataset)
++registry.icl_datasets.register('generation_task_with_answers')(InContextLearningGenerationTaskWithAnswersDataset)

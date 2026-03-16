@@ -1,0 +1,10 @@
+output_path: ./clustering
+dataset_name: mlfoundations/dclm-baseline-1.0
+num_docs: 25600
+embedder: sentence-transformers/all-MiniLM-L6-v2
+num_levels: 2
+num_clusters_per_level: 16
+num_examples_per_cluster_per_batch: 50
+num_iter: 10
+balancing: 0.09375
+seed: 0
